@@ -1,0 +1,602 @@
+// ENet for sysl — reliable and unreliable UDP, in channels, between hosts and peers.
+//
+// ENet is a thin layer over UDP: a connection, up to 255 independent channels on it, and per-packet
+// choice between *reliable* (resent until acknowledged, delivered in order) and *unreliable*
+// (dropped if late, sequenced or not). It is what a game wants and TCP's one ordered stream is not.
+//
+//     import sh.sysl.enet.{initialize, server, client, address, Reliable, Connect, Receive}
+//
+//     initialize()?
+//     val s = server(address("127.0.0.1", 7777)?, 32, 2)?
+//
+//     loop
+//         s.service(10)? match
+//             Some(Receive(peer, channel, packet)) -> peer.send(channel, packet.bytes(), Reliable)?
+//             _ -> ()
+//
+// ## Ownership
+//
+// A `Host` is a `&Host`: it owns its sockets and every `Peer` it hands out, and destroys them when
+// the last reference goes. **A `Peer` is a handle into its host and is valid only while that host
+// lives**; it is a plain value because ENet owns the peer, not the program. A received `Packet` is a
+// `&Packet` that ENet requires be destroyed, and is, when it is dropped. Sending copies the bytes
+// into a packet ENet then owns, so no sent packet is ever destroyed twice.
+//
+// ## Driving the host
+//
+// ENet does nothing in the background. Every connect, disconnect, resend and delivery happens inside
+// `service` (or `check_events` and `flush`), so a program calls `service` often — a game once a
+// frame with a timeout of 0.
+
+module sh.sysl.enet
+
+import sh.sysl.enet.c
+import sysl.slices.{as_ptr, as_mut_ptr}
+import sysl.text.{cstring, from_utf8}
+import sysl.buf.{Buf, buf}
+import sysl.raw.ptr_cast
+
+// ## Errors
+
+enum Error
+    // `enet_initialize` failed.
+    InitFailed
+    // The address text is not an IPv4 address, or the name does not resolve.
+    BadAddress(text: string)
+    // A host could not be made: no socket, bad port, or more than 4095 peers or 255 channels.
+    HostFailed
+    // `connect` found no free peer slot on this host.
+    NoFreePeer
+    // `enet_peer_send` refused: the peer is not connected, the channel does not exist, or the packet
+    // is larger than the host allows.
+    SendFailed
+    // A packet could not be allocated.
+    OutOfMemory
+    // The host's socket failed while servicing.
+    ServiceFailed
+    // The compressor could not be installed.
+    CompressFailed
+    // The peer's channel count is not one this call can use.
+    BadChannel
+end Error
+
+describe(e: Error) -> string = e match
+    InitFailed -> "enet_initialize failed"
+    BadAddress(t) -> s"not an IPv4 address or a name that resolves: ${t}"
+    HostFailed -> "could not create the host"
+    NoFreePeer -> "no free peer slot"
+    SendFailed -> "the packet could not be queued"
+    OutOfMemory -> "out of memory"
+    ServiceFailed -> "the host's socket failed"
+    CompressFailed -> "the compressor could not be installed"
+    BadChannel -> "no such channel"
+
+// ## Global
+
+// Starts ENet. Call once before anything else; on Unix it cannot fail.
+initialize() -> Result[unit, Error] = if c.initialize() == 0 then Ok(()) else Err(InitFailed)
+
+// Starts ENet with an allocator of the program's own, for the whole process. `malloc` and `free` are
+// both required. Call before anything else allocates.
+initialize_with_allocator(malloc: *extern(usize) -> *u8, free: *extern(*u8) -> unit) -> Result[unit, Error]
+    var cb = c.Callbacks(malloc, free, null)
+
+    if c.initialize_with_callbacks(c.VERSION, &cb) == 0 then Ok(()) else Err(InitFailed)
+end initialize_with_allocator
+
+deinitialize() = c.deinitialize()
+
+// `(major, minor, patch)` of the library this program is linked against, which is not necessarily
+// the one it was compiled against.
+linked_version() -> (u32, u32, u32)
+    val v = c.linked_version()
+
+    ((v >> 16) & 255, (v >> 8) & 255, v & 255)
+end linked_version
+
+// ENet's millisecond clock, which wraps at 2^32.
+time() -> u32 = c.time_get()
+
+set_time(t: u32) = c.time_set(t)
+
+// ## Addresses
+
+struct Address
+    host: u32
+    port: u16
+
+    to_c(self) -> c.Address = c.Address(self.host, self.port)
+
+    // The dotted-quad form. `host` is in network byte order, which is what ENet stores.
+    ip(self) -> Result[string, Error]
+        var raw = self.to_c()
+        var b: [64]u8
+
+        if c.address_get_host_ip(&raw, &b[0], 64) != 0 then return Err(BadAddress("address"))
+
+        Ok(cstr_text(b))
+    end ip
+
+    // The name a reverse lookup gives, falling back to nothing: an address with no name is an `Err`.
+    hostname(self) -> Result[string, Error]
+        var raw = self.to_c()
+        var b: [256]u8
+
+        if c.address_get_host(&raw, &b[0], 256) != 0 then return Err(BadAddress("address"))
+
+        Ok(cstr_text(b))
+    end hostname
+end Address
+
+private cstr_text(b: []const u8) -> string
+    var n: usize = 0
+
+    while n < b.len && b[n] != 0 do n += 1
+
+    from_utf8(b[0..<n]).unwrap_or("")
+end cstr_text
+
+private from_c(a: c.Address) -> Address = Address(a.host, a.port)
+
+// An address from dotted-quad text, such as `"127.0.0.1"`.
+address(ip: string, port: u16) -> Result[Address, Error]
+    var a = c.Address(0, port)
+    val n = cstring(ip)
+
+    if c.address_set_host_ip(&a, n.ptr) != 0 then return Err(BadAddress(ip))
+
+    Ok(from_c(a))
+end address
+
+// An address from a host name, resolved through the system resolver. May block.
+resolve(name: string, port: u16) -> Result[Address, Error]
+    var a = c.Address(0, port)
+    val n = cstring(name)
+
+    if c.address_set_host(&a, n.ptr) != 0 then return Err(BadAddress(name))
+
+    Ok(from_c(a))
+end resolve
+
+// Every interface: what a server binds to.
+any_address(port: u16) -> Address = Address(c.HOST_ANY, port)
+
+// The broadcast address, for `connect` to find a server on the local network.
+broadcast_address(port: u16) -> Address = Address(c.HOST_BROADCAST, port)
+
+// ## Delivery
+
+// How a packet travels. The first three are the ones a game picks between.
+enum Delivery
+    // Resent until acknowledged; arrives, and in order with the other reliable packets of its channel.
+    Reliable
+    // Sent once; may be dropped, and a late one is discarded rather than delivered out of order.
+    Unreliable
+    // Sent once, with no ordering at all: it is delivered whenever it arrives, even after a later one.
+    Unsequenced
+    // Unreliable, but a packet larger than the MTU is fragmented rather than turned reliable.
+    UnreliableFragmented
+
+    flags(self) -> u32 = self match
+        Reliable -> c.PACKET_FLAG_RELIABLE
+        Unreliable -> 0
+        Unsequenced -> c.PACKET_FLAG_UNSEQUENCED
+        UnreliableFragmented -> c.PACKET_FLAG_UNRELIABLE_FRAGMENT
+end Delivery
+
+// ## Packets
+
+// A packet that arrived. Destroyed when dropped.
+struct Packet
+    private p: *c.Packet
+
+    len(&self) -> usize = self.p.data_length
+
+    // The flags it was sent with: `reliable()` and `unsequenced()` read them.
+    flags(&self) -> u32 = self.p.flags
+
+    reliable(&self) -> bool = self.p.flags & c.PACKET_FLAG_RELIABLE != 0
+
+    unsequenced(&self) -> bool = self.p.flags & c.PACKET_FLAG_UNSEQUENCED != 0
+
+    // A copy of the payload.
+    bytes(&self) -> Buf[u8]
+        var out: Buf[u8] = buf()
+        val d = self.p.data
+
+        for i in 0..<self.p.data_length do out.push(d[i])
+
+        out
+    end bytes
+
+    // The payload as text, or `None` if it is not UTF-8.
+    text(&self) -> Option[string]
+        val b = self.bytes()
+
+        from_utf8(b.view()).ok()
+    end text
+end Packet
+
+impl Drop for Packet
+    drop(self)
+        c.packet_destroy(self.p)
+end Packet
+
+// ## Peers
+
+enum PeerState
+    Disconnected
+    Connecting
+    AcknowledgingConnect
+    ConnectionPending
+    ConnectionSucceeded
+    Connected
+    DisconnectLater
+    Disconnecting
+    AcknowledgingDisconnect
+    Zombie
+end PeerState
+
+private state_of(n: u32) -> PeerState
+    if n == c.PEER_STATE_CONNECTING then return Connecting
+    if n == c.PEER_STATE_ACKNOWLEDGING_CONNECT then return AcknowledgingConnect
+    if n == c.PEER_STATE_CONNECTION_PENDING then return ConnectionPending
+    if n == c.PEER_STATE_CONNECTION_SUCCEEDED then return ConnectionSucceeded
+    if n == c.PEER_STATE_CONNECTED then return Connected
+    if n == c.PEER_STATE_DISCONNECT_LATER then return DisconnectLater
+    if n == c.PEER_STATE_DISCONNECTING then return Disconnecting
+    if n == c.PEER_STATE_ACKNOWLEDGING_DISCONNECT then return AcknowledgingDisconnect
+    if n == c.PEER_STATE_ZOMBIE then return Zombie
+
+    Disconnected
+end state_of
+
+// The other end of a connection. **Valid while its host is.**
+struct Peer
+    private p: *c.Peer
+
+    // Queues `data` on `channel`. The bytes are copied, so the caller's buffer is free at once; the
+    // packet leaves at the next `service` or `flush`.
+    send(self, channel: u8, data: []const u8, how: Delivery) -> Result[unit, Error]
+        if usize(channel) >= self.p.channel_count then return Err(BadChannel)
+
+        val pk = c.packet_create(as_ptr(data), data.len, how.flags())
+
+        if pk == null then return Err(OutOfMemory)
+
+        // A refused send leaves the packet ours to destroy; an accepted one is ENet's.
+        if c.peer_send(self.p, channel, pk) < 0
+            c.packet_destroy(pk)
+            return Err(SendFailed)
+
+        Ok(())
+    end send
+
+    send_text(self, channel: u8, text: string, how: Delivery) -> Result[unit, Error] = self.send(channel, text.bytes, how)
+
+    // Asks the other end to disconnect, politely: queued packets are dropped, the `Disconnect` event
+    // arrives once it acknowledges. `data` reaches the other side's `Disconnect` event.
+    disconnect(self, data: u32 = 0) = c.peer_disconnect(self.p, data)
+
+    // Like `disconnect`, but only after every queued packet has been delivered.
+    disconnect_later(self, data: u32 = 0) = c.peer_disconnect_later(self.p, data)
+
+    // Disconnects at once, sending the notice but not waiting for it. No event is generated.
+    disconnect_now(self, data: u32 = 0) = c.peer_disconnect_now(self.p, data)
+
+    // Drops the connection with no notice at all.
+    reset(self) = c.peer_reset(self.p)
+
+    ping(self) = c.peer_ping(self.p)
+
+    // How often a ping is sent while idle, in milliseconds.
+    set_ping_interval(self, ms: u32) = c.peer_ping_interval(self.p, ms)
+
+    // When the peer is given up on: `limit` resends and `minimum`..`maximum` milliseconds. 0 keeps
+    // the default of each.
+    set_timeout(self, limit: u32, minimum: u32, maximum: u32) = c.peer_timeout(self.p, limit, minimum, maximum)
+
+    // How unreliable packets are throttled when the link is congested.
+    configure_throttle(self, interval: u32, acceleration: u32, deceleration: u32) =
+        c.peer_throttle_configure(self.p, interval, acceleration, deceleration)
+
+    // The next packet queued for this peer, with its channel. Needed only after `check_events`
+    // is not used; `service` delivers packets as `Receive` events.
+    receive(self) -> Option[(u8, &Packet)]
+        var ch: u8 = 0
+        val pk = c.peer_receive(self.p, &ch)
+
+        if pk == null then None else Some((ch, Packet(pk)))
+    end receive
+
+    state(self) -> PeerState = state_of(self.p.state)
+
+    connected(self) -> bool = self.p.state == c.PEER_STATE_CONNECTED
+
+    address(self) -> Address = from_c(self.p.address)
+
+    // A number the program may keep against this peer. ENet never reads it.
+    user_data(self) -> usize = usize(self.p.data)
+
+    set_user_data(self, v: usize)
+        var q = self.p
+        q.data = ptr_of(v)
+    end set_user_data
+
+    channel_count(self) -> usize = self.p.channel_count
+
+    // The slot this peer has in its host, which names it for a server's lifetime.
+    id(self) -> u16 = self.p.incoming_peer_id
+
+    mtu(self) -> u32 = self.p.mtu
+
+    // Mean round trip, in milliseconds, between a reliable send and its acknowledgement.
+    round_trip_time(self) -> u32 = self.p.round_trip_time
+
+    packets_sent(self) -> u32 = self.p.packets_sent
+
+    packets_lost(self) -> u32 = self.p.packets_lost
+
+    // Mean loss of reliable packets as a ratio of `packet_loss_scale()`.
+    packet_loss(self) -> u32 = self.p.packet_loss
+
+    ping_interval(self) -> u32 = self.p.ping_interval
+
+    // `(limit, minimum, maximum)` as `set_timeout` took them.
+    timeout(self) -> (u32, u32, u32) = (self.p.timeout_limit, self.p.timeout_minimum, self.p.timeout_maximum)
+
+    // `(interval, acceleration, deceleration)` as `configure_throttle` took them.
+    throttle(self) -> (u32, u32, u32) =
+        (self.p.packet_throttle_interval, self.p.packet_throttle_acceleration, self.p.packet_throttle_deceleration)
+
+    incoming_bandwidth(self) -> u32 = self.p.incoming_bandwidth
+
+    outgoing_bandwidth(self) -> u32 = self.p.outgoing_bandwidth
+
+    // The same peer: two handles into one slot.
+    same(self, other: Peer) -> bool = usize(self.p) == usize(other.p)
+end Peer
+
+private ptr_of(v: usize) -> *u8 = ptr_cast(v)
+
+packet_loss_scale() -> u32 = c.PEER_PACKET_LOSS_SCALE
+
+// ## Events
+
+enum Event
+    // A connection finished: one a peer requested of this server, or one this host asked for.
+    Connect(peer: Peer, data: u32)
+    // A peer disconnected or timed out. `data` is what its `disconnect` gave.
+    Disconnect(peer: Peer, data: u32)
+    // A packet arrived on `channel`.
+    Receive(peer: Peer, channel: u8, packet: &Packet)
+end Event
+
+// ## Hosts
+
+struct Host
+    private h: *c.Host
+
+    // Starts a connection. The `Connect` event arrives from `service` once it completes; the peer is
+    // usable for `send` only after that.
+    connect(&self, to: Address, channels: usize, data: u32 = 0) -> Result[Peer, Error]
+        var a = to.to_c()
+        val p = c.host_connect(self.h, &a, channels, data)
+
+        if p == null then Err(NoFreePeer) else Ok(Peer(p))
+    end connect
+
+    // Runs the host for up to `timeout_ms` milliseconds and answers the first event, if any.
+    service(&self, timeout_ms: u32) -> Result[Option[Event], Error]
+        var e = c.Event(0, null, 0, 0, null)
+        val n = c.host_service(self.h, &e, timeout_ms)
+
+        if n < 0 then return Err(ServiceFailed)
+        if n == 0 then return Ok(None)
+
+        Ok(event_of(e))
+    end service
+
+    // The next event already waiting, without touching the network.
+    check_events(&self) -> Result[Option[Event], Error]
+        var e = c.Event(0, null, 0, 0, null)
+        val n = c.host_check_events(self.h, &e)
+
+        if n < 0 then return Err(ServiceFailed)
+        if n == 0 then return Ok(None)
+
+        Ok(event_of(e))
+    end check_events
+
+    // Sends everything queued without waiting for events.
+    flush(&self) = c.host_flush(self.h)
+
+    // Queues `data` to every connected peer on `channel`.
+    broadcast(&self, channel: u8, data: []const u8, how: Delivery) -> Result[unit, Error]
+        val pk = c.packet_create(as_ptr(data), data.len, how.flags())
+
+        if pk == null then return Err(OutOfMemory)
+
+        c.host_broadcast(self.h, channel, pk)
+
+        Ok(())
+    end broadcast
+
+    // The most channels a connecting peer may ask for. 0 is the protocol's maximum.
+    set_channel_limit(&self, limit: usize) = c.host_channel_limit(self.h, limit)
+
+    // Bytes a second; 0 is unlimited.
+    set_bandwidth_limit(&self, incoming: u32, outgoing: u32) = c.host_bandwidth_limit(self.h, incoming, outgoing)
+
+    // Compresses every packet with ENet's range coder. **Both ends must do it.**
+    compress(&self) -> Result[unit, Error] = if c.host_compress_with_range_coder(self.h) == 0 then Ok(()) else Err(CompressFailed)
+
+    // Installs a compressor of the program's own. `context` must be non-null.
+    compress_with(&self, comp: c.Compressor)
+        var k = comp
+
+        c.host_compress(self.h, &k)
+    end compress_with
+
+    // Checks every packet with CRC32; a packet that fails is dropped. **Both ends must do it.**
+    enable_crc32(&self)
+        var q = self.h
+        q.checksum = &c.crc32
+    end enable_crc32
+
+    // The address the host's socket is bound to, which is how a server made with port 0 learns the
+    // port it was given.
+    local_address(&self) -> Result[Address, Error]
+        var a = c.Address(0, 0)
+
+        if c.socket_get_address(self.h.socket, &a) != 0 then return Err(ServiceFailed)
+
+        Ok(from_c(a))
+    end local_address
+
+    // How many peer slots the host has.
+    peer_limit(&self) -> usize = self.h.peer_count
+
+    connected_peers(&self) -> usize = self.h.connected_peers
+
+    // The peer in slot `i`, connected or not.
+    peer(&self, i: usize) -> Option[Peer]
+        if i >= self.h.peer_count then return None
+
+        val base: usize = usize(self.h.peers)
+
+        Some(Peer(ptr_cast(base + i * sizeof(c.Peer))))
+    end peer
+
+    total_sent_data(&self) -> u32 = self.h.total_sent_data
+
+    total_sent_packets(&self) -> u32 = self.h.total_sent_packets
+
+    total_received_data(&self) -> u32 = self.h.total_received_data
+
+    total_received_packets(&self) -> u32 = self.h.total_received_packets
+
+    // The counters ENet asks a program to reset before they wrap.
+    reset_totals(&self)
+        var q = self.h
+        q.total_sent_data = 0
+        q.total_sent_packets = 0
+        q.total_received_data = 0
+        q.total_received_packets = 0
+    end reset_totals
+
+    // How many peers may connect from one IP address.
+    set_duplicate_peers(&self, n: usize)
+        var q = self.h
+        q.duplicate_peers = n
+    end set_duplicate_peers
+
+    set_maximum_packet_size(&self, n: usize)
+        var q = self.h
+        q.maximum_packet_size = n
+    end set_maximum_packet_size
+
+    // Where the last raw datagram came from; meaningful inside an interceptor.
+    received_address(&self) -> Address = from_c(self.h.received_address)
+
+    // Hands every raw UDP datagram to `f` before ENet sees it: 1 to take it, 0 to leave it to ENet,
+    // -1 to fail the service call. `f` is an `extern` function, so it may be an `@export` of sysl.
+    set_interceptor(&self, f: *extern(*c.Host, *c.Event) -> i32)
+        var q = self.h
+        q.intercept = f
+    end set_interceptor
+
+    // Replaces the checksum with `f`, which must be an `extern` function of this shape.
+    set_checksum(&self, f: *extern(*c.Buffer, usize) -> u32)
+        var q = self.h
+        q.checksum = f
+    end set_checksum
+end Host
+
+impl Drop for Host
+    drop(self)
+        c.host_destroy(self.h)
+end Host
+
+private event_of(e: c.Event) -> Option[Event]
+    val peer = Peer(e.peer)
+
+    if e.ty == c.EVENT_TYPE_CONNECT then return Some(Connect(peer, e.data))
+    if e.ty == c.EVENT_TYPE_DISCONNECT then return Some(Disconnect(peer, e.data))
+    if e.ty == c.EVENT_TYPE_RECEIVE then return Some(Receive(peer, e.channel_id, Packet(e.packet)))
+
+    None
+end event_of
+
+// A host that listens at `at`. Port 0 takes any free port; `local_address` says which.
+server(at: Address, max_peers: usize, channels: usize, incoming: u32 = 0, outgoing: u32 = 0) -> Result[&Host, Error]
+    var a = at.to_c()
+    val h = c.host_create(&a, max_peers, channels, incoming, outgoing)
+
+    if h == null then Err(HostFailed) else Ok(Host(h))
+end server
+
+// A host with no address, which can only connect out.
+client(max_peers: usize = 1, channels: usize = 1, incoming: u32 = 0, outgoing: u32 = 0) -> Result[&Host, Error]
+    val h = c.host_create(null, max_peers, channels, incoming, outgoing)
+
+    if h == null then Err(HostFailed) else Ok(Host(h))
+end client
+
+// ## The range coder, on its own
+
+// ENet's compressor as a plain codec: `Some(compressed)` or `None` when the result would not fit in
+// `limit` bytes or the coder failed.
+range_compress(data: []const u8, limit: usize) -> Option[Buf[u8]]
+    val ctx = c.range_coder_create()
+
+    if ctx == null then return None
+
+    var inp = c.Buffer(as_ptr(data), data.len)
+    var out: Buf[u8] = buf()
+
+    for _ in 0..<limit do out.push(0)
+
+    val n = c.range_coder_compress(ctx, &inp, 1, data.len, as_mut_ptr(out.view_mut()), limit)
+
+    c.range_coder_destroy(ctx)
+
+    if n == 0 then return None
+
+    var r: Buf[u8] = buf()
+
+    for i in 0..<n do r.push(out[i])
+
+    Some(r)
+end range_compress
+
+// The inverse, into at most `limit` bytes.
+range_decompress(data: []const u8, limit: usize) -> Option[Buf[u8]]
+    val ctx = c.range_coder_create()
+
+    if ctx == null then return None
+
+    var out: Buf[u8] = buf()
+
+    for _ in 0..<limit do out.push(0)
+
+    val n = c.range_coder_decompress(ctx, as_ptr(data), data.len, as_mut_ptr(out.view_mut()), limit)
+
+    c.range_coder_destroy(ctx)
+
+    if n == 0 then return None
+
+    var r: Buf[u8] = buf()
+
+    for i in 0..<n do r.push(out[i])
+
+    Some(r)
+end range_decompress
+
+// CRC32 as ENet computes it for a checksummed host. **The result is in network byte order**, so on a
+// little-endian machine it is the byte swap of the usual CRC-32.
+crc32(data: []const u8) -> u32
+    var b = c.Buffer(as_ptr(data), data.len)
+
+    c.crc32(&b, 1)
+end crc32

@@ -1,0 +1,36 @@
+// ENet for sysl — reliable UDP for games, bound to the library the machine has.
+//
+// This is the block a consumer writes to reach this package:
+//
+//     dependencies {
+//       enet { git = "github.com/sysl-lang/enet", version = "0.1.0" }
+//     }
+//
+// The coordinate is identity rather than a URL, so it carries no `https://`, and the version is the
+// tag `v0.1.0` on this repository.
+//
+// **ENet has to be installed, and so do its headers.** It is vendored nowhere: ENet is a socket
+// library, so there is no board it could run on, and the version a CVE watch cares about is the
+// system's rather than a copy's.
+//
+//     brew install enet              # macOS
+//     sudo apt install libenet-dev   # Debian / Ubuntu
+
+package {
+  name    = "enet"
+  version = "0.1.0"
+
+  // The compiler this was written against and the only one it is known to build with.
+  sysl = "0.11.5"
+}
+
+// `posix` because ENet opens UDP sockets and reads a clock; `heap` because the binding boxes every
+// host and every received packet so that a destructor runs.
+requires {
+  heap  = true
+  posix = true
+
+  pkg_config {
+    libenet = "ENet — `brew install enet` on macOS, Debian's libenet-dev, Arch's enet"
+  }
+}

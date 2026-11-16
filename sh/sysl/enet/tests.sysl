@@ -1,0 +1,939 @@
+module sh.sysl.enet
+@tests
+
+import sh.sysl.enet.c
+import sysl.harness.*
+import sysl.buf.{Buf, buf}
+import sysl.slices.as_ptr
+
+// What the binding claims, over real UDP on the loopback interface.
+//
+// **A host and a client live in one test and one thread**, so nothing runs unless the test services
+// them: `Net.pump` is the game loop. Every wait is bounded by a round count whose overflow is an
+// assertion, so a mutation that stops packets arriving fails rather than hangs.
+
+// -- A pair of hosts on loopback ------------------------------------------------------------------
+
+struct Net
+    srv: &Host
+    cli: &Host
+    sev: &Buf[Event]
+    cev: &Buf[Event]
+    port: u16
+
+    // Services both hosts once, keeping every event each produced.
+    step(self)
+        drain(self.srv, self.sev)
+        drain(self.cli, self.cev)
+    end step
+
+    // Runs the loop until both lists hold at least the counts asked for, or fails.
+    until(self, server_events: usize, client_events: usize)
+        for _ in 0..<2000
+            if self.sev.len() >= server_events && self.cev.len() >= client_events then return
+
+            self.step()
+
+        panic(s"gave up with ${self.sev.len()} server and ${self.cev.len()} client events")
+    end until
+
+    // Runs a fixed number of rounds, for asserting that nothing more arrives.
+    rounds(self, n: usize)
+        for _ in 0..<n do self.step()
+    end rounds
+end Net
+
+private drain(h: &Host, into: &Buf[Event])
+    var e = h.service(1).unwrap()
+
+    loop
+        e match
+            Some(ev) -> into.push(ev)
+            None -> return
+
+        e = h.check_events().unwrap()
+end drain
+
+private pair(channels: usize) -> Net
+    val srv = server(address("127.0.0.1", 0).unwrap(), 4, channels).unwrap()
+    val port = srv.local_address().unwrap().port
+    val cli = client(1, channels).unwrap()
+    val sev: &Buf[Event] = buf()
+    val cev: &Buf[Event] = buf()
+
+    Net(srv, cli, sev, cev, port)
+end pair
+
+// A pair with the client's connection already made, and the connect events cleared.
+private connected(channels: usize) -> (Net, Peer, Peer)
+    val n = pair(channels)
+    val cp = n.cli.connect(address("127.0.0.1", n.port).unwrap(), channels, 7).unwrap()
+
+    n.until(1, 1)
+
+    var sp: Option[Peer] = None
+
+    n.sev[0] match
+        Connect(p, _) -> sp = Some(p)
+        _ -> panic("the server's first event was not a connect")
+
+    n.sev.clear()
+    n.cev.clear()
+
+    (n, cp, sp.unwrap())
+end connected
+
+private text_of(e: Event) -> string = e match
+    Receive(_, _, p) -> p.text().unwrap()
+    _ -> panic("not a packet")
+
+// -- Global ---------------------------------------------------------------------------------------
+
+@test("initialize succeeds and the linked version is the header's")
+global_state()
+    initialize().unwrap()
+
+    val v = linked_version()
+
+    assert_eq(v.0, c.VERSION_MAJOR)
+    assert_eq(v.1, c.VERSION_MINOR)
+    assert_eq(v.2, c.VERSION_PATCH)
+    assert_eq(c.VERSION, (c.VERSION_MAJOR << 16) | (c.VERSION_MINOR << 8) | c.VERSION_PATCH)
+
+@test("the clock can be set and then runs forward")
+clock()
+    set_time(5000)
+
+    val t = time()
+
+    assert(t >= 5000 && t < 5500, "the clock started from what was set")
+
+@test("crc32 of 123456789 is the standard check value, in network byte order")
+crc32_vector()
+    val got = crc32("123456789".bytes)
+
+    // CRC-32/ISO-HDLC's check value is 0xCBF43926; ENet stores it big-endian.
+    assert_eq(got.swap_bytes(), u32(0xCBF43926), "the check value of the standard")
+    assert_eq(crc32("".bytes), u32(0))
+    assert(crc32("a".bytes) != crc32("b".bytes), "different input, different sum")
+
+// -- Addresses ------------------------------------------------------------------------------------
+
+@test("an address round-trips through its text")
+address_text()
+    val a = address("192.168.7.42", 4000).unwrap()
+
+    assert_eq(a.port, u16(4000))
+    assert_eq(a.ip().unwrap(), "192.168.7.42")
+
+    // Network byte order: the first octet is the low byte on a little-endian machine.
+    assert_eq(a.to_c().host, u32(0x2A07A8C0))
+
+@test("loopback has a name")
+address_hostname()
+    val h = address("127.0.0.1", 1).unwrap().hostname().unwrap()
+
+    assert(h.len > 0, "a name came back")
+
+@test("text that is not an address is refused with the text")
+address_bad()
+    address("not an address.invalid", 1) match
+        Err(BadAddress(t)) -> assert_eq(t, "not an address.invalid")
+        _ -> panic("expected BadAddress")
+
+    address("999.1.1.1", 1) match
+        Err(BadAddress(_)) -> ()
+        _ -> panic("octets over 255 are not an address")
+
+@test("resolve finds localhost")
+address_resolve()
+    val a = resolve("localhost", 9).unwrap()
+
+    assert_eq(a.port, u16(9))
+    assert_eq(a.ip().unwrap(), "127.0.0.1")
+
+    resolve("no-such-host.invalid", 9) match
+        Err(BadAddress(_)) -> ()
+        _ -> panic("expected BadAddress")
+
+@test("any and broadcast are the header's constants")
+address_special()
+    assert_eq(any_address(5).host, c.HOST_ANY)
+    assert_eq(broadcast_address(5).host, c.HOST_BROADCAST)
+    assert_eq(broadcast_address(5).ip().unwrap(), "255.255.255.255")
+    assert_eq(any_address(5).ip().unwrap(), "0.0.0.0")
+
+// -- Connecting -----------------------------------------------------------------------------------
+
+@test("a client connects, and both ends see it, with the connect data")
+connect_events()
+    val n = pair(3)
+    val cp = n.cli.connect(address("127.0.0.1", n.port).unwrap(), 3, 7).unwrap()
+
+    assert_eq(cp.state(), Connecting)
+
+    n.until(1, 1)
+
+    n.sev[0] match
+        Connect(p, data) ->
+            assert_eq(data, u32(7), "the client's connect data reached the server")
+            assert(p.connected(), "the server's peer is connected")
+            assert_eq(p.channel_count(), usize(3))
+            assert_eq(p.address().ip().unwrap(), "127.0.0.1")
+        _ -> panic("expected a connect on the server")
+
+    n.cev[0] match
+        Connect(p, _) ->
+            assert(p.same(cp), "the client's event names the peer connect returned")
+            assert_eq(p.state(), Connected)
+            assert_eq(p.address().port, n.port)
+        _ -> panic("expected a connect on the client")
+
+    assert_eq(n.srv.connected_peers(), usize(1))
+    assert_eq(n.srv.peer_limit(), usize(4))
+
+@test("a connection to nobody never completes")
+connect_to_nobody()
+    val cli = client().unwrap()
+    val dead = server(address("127.0.0.1", 0).unwrap(), 1, 1).unwrap()
+    val port = dead.local_address().unwrap().port
+    val p = cli.connect(address("127.0.0.1", port).unwrap(), 1).unwrap()
+
+    // Nobody services `dead`, so the handshake is never answered.
+    for _ in 0..<50
+        cli.service(1).unwrap() match
+            Some(_) -> panic("an event from a connection nobody answered")
+            None -> ()
+
+    assert_eq(p.state(), Connecting)
+
+@test("a client with one peer slot has no second connection to give")
+no_free_peer()
+    val n = pair(1)
+    val a = address("127.0.0.1", n.port).unwrap()
+
+    n.cli.connect(a, 1).unwrap()
+
+    n.cli.connect(a, 1) match
+        Err(NoFreePeer) -> ()
+        _ -> panic("expected NoFreePeer")
+
+@test("a host that cannot be made says so")
+host_failed()
+    server(address("127.0.0.1", 0).unwrap(), 5000, 1) match
+        Err(HostFailed) -> ()
+        _ -> panic("more peers than the protocol has ids for")
+
+@test("a port in use is a host that cannot be made")
+host_port_taken()
+    val n = pair(1)
+
+    server(address("127.0.0.1", n.port).unwrap(), 1, 1) match
+        Err(HostFailed) -> ()
+        _ -> panic("the port was taken")
+
+@test("the channel limit caps what a client may ask for")
+channel_limit()
+    val n = pair(4)
+
+    n.srv.set_channel_limit(2)
+    n.cli.connect(address("127.0.0.1", n.port).unwrap(), 4).unwrap()
+    n.until(1, 1)
+
+    n.sev[0] match
+        Connect(p, _) -> assert_eq(p.channel_count(), usize(2), "the server negotiated down")
+        _ -> panic("expected a connect")
+
+    n.cev[0] match
+        Connect(p, _) -> assert_eq(p.channel_count(), usize(2), "and so did the client")
+        _ -> panic("expected a connect")
+
+@test("declared bandwidth reaches the other end")
+bandwidth()
+    val srv = server(address("127.0.0.1", 0).unwrap(), 1, 1).unwrap()
+    val port = srv.local_address().unwrap().port
+    val cli = client(1, 1, 50000, 60000).unwrap()
+    val sev: &Buf[Event] = buf()
+    val cev: &Buf[Event] = buf()
+    val n = Net(srv, cli, sev, cev, port)
+
+    cli.connect(address("127.0.0.1", port).unwrap(), 1).unwrap()
+    n.until(1, 1)
+
+    n.sev[0] match
+        Connect(p, _) ->
+            assert_eq(p.incoming_bandwidth(), u32(50000))
+            assert_eq(p.outgoing_bandwidth(), u32(60000))
+        _ -> panic("expected a connect")
+
+    srv.set_bandwidth_limit(1000, 2000)
+
+// -- Packets on channels --------------------------------------------------------------------------
+
+@test("reliable packets arrive on the channel they were sent on, in order")
+reliable_channels()
+    val (n, cp, _) = connected(3)
+
+    cp.send_text(0, "zero-a", Reliable).unwrap()
+    cp.send_text(2, "two", Reliable).unwrap()
+    cp.send_text(0, "zero-b", Reliable).unwrap()
+    cp.send_text(1, "one", Reliable).unwrap()
+    n.until(4, 0)
+
+    var zero: Buf[string] = buf()
+    var one: Buf[string] = buf()
+    var two: Buf[string] = buf()
+
+    for i in 0..<n.sev.len()
+        n.sev[i] match
+            Receive(peer, ch, pk) ->
+                assert(pk.reliable(), "marked reliable")
+                assert(peer.connected())
+
+                if ch == 0 then zero.push(pk.text().unwrap())
+                elif ch == 1 then one.push(pk.text().unwrap())
+                else two.push(pk.text().unwrap())
+            _ -> panic("only packets expected")
+
+    assert_eq(zero.len(), usize(2))
+    assert_eq(zero[0], "zero-a", "order within a channel is kept")
+    assert_eq(zero[1], "zero-b")
+    assert_eq(one.len(), usize(1))
+    assert_eq(one[0], "one")
+    assert_eq(two.len(), usize(1))
+    assert_eq(two[0], "two")
+
+@test("unreliable and unsequenced packets arrive over loopback and are not marked reliable")
+unreliable_delivery()
+    val (n, cp, _) = connected(2)
+
+    cp.send_text(1, "fast", Unreliable).unwrap()
+    cp.send_text(1, "loose", Unsequenced).unwrap()
+    n.until(2, 0)
+
+    var got_fast = false
+    var got_loose = false
+
+    for i in 0..<n.sev.len()
+        n.sev[i] match
+            Receive(_, ch, pk) ->
+                assert_eq(ch, u8(1))
+                assert(!pk.reliable(), "not reliable")
+
+                if pk.text().unwrap() == "fast"
+                    got_fast = true
+                    assert(!pk.unsequenced(), "sequenced")
+                else
+                    got_loose = true
+                    assert(pk.unsequenced(), "unsequenced")
+            _ -> panic("only packets expected")
+
+    assert(got_fast && got_loose, "both arrived")
+
+@test("the server answers on the same channel")
+server_to_client()
+    val (n, _, sp) = connected(2)
+
+    sp.send_text(1, "pong", Reliable).unwrap()
+    n.until(0, 1)
+
+    n.cev[0] match
+        Receive(_, ch, pk) ->
+            assert_eq(ch, u8(1))
+            assert_eq(pk.text().unwrap(), "pong")
+            assert_eq(pk.len(), usize(4))
+        _ -> panic("expected a packet")
+
+@test("binary payloads arrive byte for byte, including zeros")
+binary_payload()
+    val (n, cp, _) = connected(1)
+    val data: []const u8 = [0, 1, 255, 0, 128, 7]
+
+    cp.send(0, data, Reliable).unwrap()
+    n.until(1, 0)
+
+    n.sev[0] match
+        Receive(_, _, pk) ->
+            val b = pk.bytes()
+
+            assert_eq(b.len(), usize(6))
+            assert_eq(b[0], u8(0))
+            assert_eq(b[2], u8(255))
+            assert_eq(b[3], u8(0))
+            assert_eq(b[4], u8(128))
+            assert_eq(b[5], u8(7))
+        _ -> panic("expected a packet")
+
+@test("a payload larger than the MTU is fragmented and reassembled, reliable and unreliable")
+large_payload()
+    val (n, cp, _) = connected(2)
+    var big: Buf[u8] = buf()
+
+    for i in 0..<9000 do big.push(u8(i % 251))
+
+    cp.send(0, big.view(), Reliable).unwrap()
+    cp.send(1, big.view(), UnreliableFragmented).unwrap()
+    n.until(2, 0)
+
+    for i in 0..<2
+        n.sev[i] match
+            Receive(_, _, pk) ->
+                val b = pk.bytes()
+
+                assert_eq(b.len(), usize(9000))
+
+                for k in 0..<9000 do assert_eq(b[k], u8(k % 251))
+            _ -> panic("expected a packet")
+
+@test("an empty packet is a packet")
+empty_payload()
+    val (n, cp, _) = connected(1)
+
+    cp.send_text(0, "", Reliable).unwrap()
+    n.until(1, 0)
+
+    n.sev[0] match
+        Receive(_, _, pk) -> assert_eq(pk.len(), usize(0))
+        _ -> panic("expected a packet")
+
+@test("a broadcast reaches every connected peer")
+broadcast_reaches()
+    val (n, _, _) = connected(2)
+
+    n.srv.broadcast(1, "all".bytes, Reliable).unwrap()
+    n.until(0, 1)
+
+    n.cev[0] match
+        Receive(_, ch, pk) ->
+            assert_eq(ch, u8(1))
+            assert_eq(pk.text().unwrap(), "all")
+        _ -> panic("expected a packet")
+
+@test("a second client is a second peer on the server")
+two_clients()
+    val (n, _, first) = connected(1)
+    val c2 = client(1, 1).unwrap()
+    val e2: &Buf[Event] = buf()
+
+    c2.connect(address("127.0.0.1", n.port).unwrap(), 1).unwrap()
+
+    for _ in 0..<2000
+        if n.sev.len() >= 1 && e2.len() >= 1 then break
+
+        n.step()
+        drain(c2, e2)
+
+    assert_eq(n.srv.connected_peers(), usize(2))
+
+    n.sev[0] match
+        Connect(p, _) -> assert(!p.same(first), "a different slot")
+        _ -> panic("expected a connect")
+
+    n.srv.broadcast(0, "hi".bytes, Reliable).unwrap()
+
+    for _ in 0..<2000
+        if n.cev.len() >= 1 && e2.len() >= 2 then break
+
+        n.step()
+        drain(c2, e2)
+
+    assert_eq(n.cev.len(), usize(1))
+    assert_eq(e2.len(), usize(2), "connect then the broadcast")
+
+@test("a packet larger than the host allows is refused at the send")
+maximum_packet_size()
+    val (n, cp, _) = connected(1)
+
+    n.cli.set_maximum_packet_size(100)
+
+    var big: Buf[u8] = buf()
+
+    for _ in 0..<200 do big.push(1)
+
+    cp.send(0, big.view(), Reliable) match
+        Err(SendFailed) -> ()
+        _ -> panic("expected SendFailed")
+
+    cp.send_text(0, "small", Reliable).unwrap()
+
+@test("sending to a channel the peer does not have is refused")
+bad_channel()
+    val (_, cp, _) = connected(2)
+
+    cp.send_text(2, "x", Reliable) match
+        Err(BadChannel) -> ()
+        _ -> panic("expected BadChannel")
+
+@test("sending before the connection completes is refused and loses no memory")
+send_before_connected()
+    val n = pair(1)
+    val cp = n.cli.connect(address("127.0.0.1", n.port).unwrap(), 1).unwrap()
+
+    cp.send_text(0, "early", Reliable) match
+        Err(SendFailed) -> ()
+        _ -> panic("expected SendFailed")
+
+@test("the peer has nothing queued to receive when service has delivered it all")
+peer_receive_empty()
+    val (_, cp, _) = connected(1)
+
+    assert(cp.receive().is_none(), "service already turned packets into events")
+
+// -- Disconnecting --------------------------------------------------------------------------------
+
+@test("disconnect reaches the other end with its data, and both ends see it")
+disconnect_events()
+    val (n, cp, sp) = connected(1)
+
+    cp.disconnect(42)
+    n.until(1, 1)
+
+    n.sev[0] match
+        Disconnect(p, data) ->
+            assert_eq(data, u32(42), "the reason crossed")
+            assert(p.same(sp))
+        _ -> panic("expected a disconnect on the server")
+
+    n.cev[0] match
+        Disconnect(_, _) -> ()
+        _ -> panic("expected a disconnect on the client")
+
+    assert_eq(cp.state(), Disconnected)
+    assert_eq(n.srv.connected_peers(), usize(0))
+
+@test("the server may hang up too")
+server_disconnect()
+    val (n, cp, sp) = connected(1)
+
+    sp.disconnect(9)
+    n.until(1, 1)
+
+    n.cev[0] match
+        Disconnect(_, data) -> assert_eq(data, u32(9))
+        _ -> panic("expected a disconnect on the client")
+
+    assert_eq(cp.state(), Disconnected)
+
+@test("disconnect_later delivers what was queued first")
+disconnect_later_delivers()
+    val (n, cp, _) = connected(1)
+
+    cp.send_text(0, "last words", Reliable).unwrap()
+    cp.disconnect_later(5)
+    n.until(2, 1)
+
+    assert_eq(text_of(n.sev[0]), "last words")
+
+    n.sev[1] match
+        Disconnect(_, data) -> assert_eq(data, u32(5))
+        _ -> panic("the packet comes before the disconnect")
+
+@test("disconnect_now sends the notice and raises no event on the caller")
+disconnect_now_is_silent()
+    val (n, cp, _) = connected(1)
+
+    cp.disconnect_now(3)
+    n.cli.flush()
+    n.until(1, 0)
+
+    n.sev[0] match
+        Disconnect(_, data) -> assert_eq(data, u32(3))
+        _ -> panic("expected a disconnect on the server")
+
+    n.rounds(20)
+
+    assert_eq(n.cev.len(), usize(0), "the caller is told nothing")
+    assert_eq(cp.state(), Disconnected)
+
+@test("a reset peer is gone without a word, and the server times it out")
+reset_is_silent()
+    val (n, cp, sp) = connected(1)
+
+    sp.set_timeout(2, 100, 300)
+    cp.reset()
+    assert_eq(cp.state(), Disconnected)
+
+    n.cli.flush()
+
+    // The client is not serviced again, so the server hears nothing and gives up on its own.
+    for _ in 0..<2000
+        if n.sev.len() >= 1 then break
+
+        drain(n.srv, n.sev)
+
+    n.sev[0] match
+        Disconnect(_, _) -> ()
+        _ -> panic("the server should time the peer out")
+
+// -- Peer settings and statistics -----------------------------------------------------------------
+
+@test("timeout, ping interval and throttle are set and read back")
+peer_settings()
+    val (_, cp, _) = connected(1)
+
+    assert_eq(cp.ping_interval(), u32(c.PEER_PING_INTERVAL), "the default")
+
+    cp.set_ping_interval(123)
+    assert_eq(cp.ping_interval(), u32(123))
+
+    cp.set_timeout(7, 1500, 9000)
+    assert_eq(cp.timeout(), (u32(7), u32(1500), u32(9000)))
+
+    cp.configure_throttle(2000, 3, 4)
+    assert_eq(cp.throttle(), (u32(2000), u32(3), u32(4)))
+
+    cp.set_timeout(0, 0, 0)
+    assert_eq(cp.timeout(), (u32(c.PEER_TIMEOUT_LIMIT), u32(c.PEER_TIMEOUT_MINIMUM), u32(c.PEER_TIMEOUT_MAXIMUM)),
+              "zero means the default")
+
+@test("user data is the program's to keep")
+peer_user_data()
+    val (_, cp, sp) = connected(1)
+
+    assert_eq(cp.user_data(), usize(0))
+
+    cp.set_user_data(0xBEEF)
+    sp.set_user_data(7)
+
+    assert_eq(cp.user_data(), usize(0xBEEF))
+    assert_eq(sp.user_data(), usize(7), "one per peer")
+
+@test("statistics move as traffic flows")
+statistics()
+    val (n, cp, _) = connected(1)
+    val before = n.cli.total_sent_packets()
+    val recv = n.srv.total_received_data()
+
+    cp.send_text(0, "count me", Reliable).unwrap()
+    n.until(1, 0)
+    cp.ping()
+    n.rounds(30)
+
+    assert(n.cli.total_sent_packets() > before, "the client sent datagrams")
+    assert(n.cli.total_sent_data() > 0, "and bytes")
+    assert(n.srv.total_received_data() > recv, "the server received them")
+    assert(n.srv.total_received_packets() > 0)
+    assert(cp.packets_sent() > 0)
+    assert_eq(cp.packets_lost(), u32(0), "loopback loses nothing")
+    assert(cp.round_trip_time() < 1000, "a round trip on loopback is quick")
+    assert(cp.mtu() >= c.PROTOCOL_MINIMUM_MTU)
+
+    n.cli.reset_totals()
+    n.srv.reset_totals()
+
+    assert_eq(n.cli.total_sent_data(), u32(0))
+    assert_eq(n.srv.total_received_packets(), u32(0))
+
+@test("peer slots can be walked")
+peer_slots()
+    val (n, _, sp) = connected(1)
+
+    assert_eq(n.srv.peer_limit(), usize(4))
+
+    var live = 0
+    var found = false
+
+    for i in 0..<4
+        val p = n.srv.peer(i).unwrap()
+
+        if p.connected() then live += 1
+        if p.same(sp) then found = true
+
+    assert_eq(live, 1)
+    assert(found, "the event's peer is one of the slots")
+    assert(n.srv.peer(4).is_none(), "past the end")
+
+@test("the duplicate-peer limit refuses a second connection from one address")
+duplicate_peers()
+    val n = pair(1)
+
+    n.srv.set_duplicate_peers(1)
+    n.cli.connect(address("127.0.0.1", n.port).unwrap(), 1).unwrap()
+    n.until(1, 1)
+
+    val c2 = client(1, 1).unwrap()
+    val e2: &Buf[Event] = buf()
+
+    c2.connect(address("127.0.0.1", n.port).unwrap(), 1).unwrap()
+
+    for _ in 0..<100
+        n.step()
+        drain(c2, e2)
+
+    assert_eq(n.srv.connected_peers(), usize(1), "the second connection from 127.0.0.1 was refused")
+    assert_eq(e2.len(), usize(0))
+
+// -- Compression and checksums --------------------------------------------------------------------
+
+@test("a compressed connection carries packets both ways")
+compressed_connection()
+    val n = pair(1)
+
+    n.srv.compress().unwrap()
+    n.cli.compress().unwrap()
+    n.cli.connect(address("127.0.0.1", n.port).unwrap(), 1).unwrap()
+    n.until(1, 1)
+
+    var text: Buf[u8] = buf()
+
+    for _ in 0..<400 do text.push(u8('a'))
+
+    var peer: Option[Peer] = None
+
+    n.sev[0] match
+        Connect(p, _) -> peer = Some(p)
+        _ -> panic("expected a connect")
+
+    peer.unwrap().send(0, text.view(), Reliable).unwrap()
+    n.until(1, 2)
+
+    n.cev[1] match
+        Receive(_, _, pk) -> assert_eq(pk.len(), usize(400))
+        _ -> panic("expected a packet")
+
+    n.cev[0] match
+        Connect(p, _) -> p.send(0, text.view(), Reliable).unwrap()
+        _ -> panic("expected a connect")
+
+    n.until(2, 2)
+
+    n.sev[1] match
+        Receive(_, _, pk) -> assert_eq(pk.len(), usize(400), "and the other way")
+        _ -> panic("expected a packet")
+
+    // The server sent 400 bytes of 'a' compressed; the client's received-data counter counts the
+    // datagram as it arrived, so it is far smaller than 400.
+    assert(n.cli.total_received_data() < 200, "the wire carried fewer bytes than the payload")
+
+@test("one end compressing and the other not is no connection")
+compression_mismatch()
+    val n = pair(1)
+
+    n.srv.compress().unwrap()
+    n.cli.connect(address("127.0.0.1", n.port).unwrap(), 1).unwrap()
+    n.rounds(100)
+
+    assert_eq(n.sev.len(), usize(0), "the server cannot read the handshake")
+    assert_eq(n.cev.len(), usize(0))
+
+@test("a custom compressor, here the range coder's own functions, works as the built-in does")
+custom_compressor()
+    val n = pair(1)
+    val k = c.Compressor(c.range_coder_create(), &c.range_coder_compress, &c.range_coder_decompress,
+                         &c.range_coder_destroy)
+    val k2 = c.Compressor(c.range_coder_create(), &c.range_coder_compress, &c.range_coder_decompress,
+                          &c.range_coder_destroy)
+
+    n.srv.compress_with(k)
+    n.cli.compress_with(k2)
+    n.cli.connect(address("127.0.0.1", n.port).unwrap(), 1).unwrap()
+    n.until(1, 1)
+
+@test("both ends checksumming is a connection, one end alone is not")
+checksums()
+    val a = pair(1)
+
+    a.srv.enable_crc32()
+    a.cli.enable_crc32()
+    a.cli.connect(address("127.0.0.1", a.port).unwrap(), 1).unwrap()
+    a.until(1, 1)
+
+    val b = pair(1)
+
+    b.srv.enable_crc32()
+    b.cli.connect(address("127.0.0.1", b.port).unwrap(), 1).unwrap()
+    b.rounds(100)
+
+    assert_eq(b.sev.len(), usize(0), "the checksum did not match")
+
+@test("a program's own checksum is called for every datagram")
+custom_checksum()
+    val n = pair(1)
+
+    n.srv.set_checksum(&count_checksum)
+    n.cli.set_checksum(&count_checksum)
+    n.cli.connect(address("127.0.0.1", n.port).unwrap(), 1).unwrap()
+    n.until(1, 1)
+
+    assert(checksum_calls > 0, "ENet called it")
+
+var checksum_calls: u32 = 0
+
+@export
+count_checksum(b: *c.Buffer, count: usize) -> u32
+    checksum_calls += 1
+
+    // A fixed value both ends agree on: valid, and cheap to be sure it is the one in use.
+    0x5EED5EED
+end count_checksum
+
+@test("the range coder round-trips, and shrinks what repeats")
+range_coder()
+    var src: Buf[u8] = buf()
+
+    for i in 0..<600 do src.push(u8('a' + u8(i % 3)))
+
+    val packed = range_compress(src.view(), 1000).unwrap()
+
+    assert(packed.len() < 300, "repetitive text is smaller")
+
+    val back = range_decompress(packed.view(), 1000).unwrap()
+
+    assert_eq(back.len(), src.len())
+
+    for i in 0..<src.len() do assert_eq(back[i], src[i])
+
+@test("the range coder reports a result that does not fit")
+range_coder_overflow()
+    var src: Buf[u8] = buf()
+
+    for i in 0..<600 do src.push(u8((i * 7 + 3) % 256))
+
+    assert(range_compress(src.view(), 4).is_none(), "4 bytes cannot hold it")
+
+// -- The raw layer --------------------------------------------------------------------------------
+
+@test("an interceptor sees every datagram")
+interceptor()
+    val n = pair(1)
+
+    n.srv.set_interceptor(&intercept_count)
+    n.cli.connect(address("127.0.0.1", n.port).unwrap(), 1).unwrap()
+    n.until(1, 1)
+
+    assert(intercepted > 0, "the interceptor ran")
+    assert_eq(n.srv.received_address().ip().unwrap(), "127.0.0.1")
+
+var intercepted: u32 = 0
+
+@export
+intercept_count(h: *c.Host, e: *c.Event) -> i32
+    intercepted += 1
+
+    0
+end intercept_count
+
+@test("the socket layer sends a datagram to itself")
+raw_sockets()
+    val s = c.socket_create(c.SOCKET_TYPE_DATAGRAM)
+
+    assert(s >= 0, "a socket")
+
+    var a = address("127.0.0.1", 0).unwrap().to_c()
+
+    assert_eq(c.socket_bind(s, &a), 0)
+    assert_eq(c.socket_set_option(s, c.SOCKOPT_NONBLOCK, 1), 0)
+    assert_eq(c.socket_set_option(s, c.SOCKOPT_RCVBUF, 65536), 0)
+
+    var got: i32 = 0
+
+    got = 99
+
+    assert_eq(c.socket_get_option(s, c.SOCKOPT_ERROR, &got), 0)
+    assert_eq(got, 0, "no pending socket error")
+    assert_eq(c.socket_get_option(s, c.SOCKOPT_RCVBUF, &got), -1, "ENet reads only the error option back")
+
+    var bound = c.Address(0, 0)
+
+    assert_eq(c.socket_get_address(s, &bound), 0)
+    assert(bound.port != 0, "the system chose a port")
+
+    val msg = "ping".bytes
+    var out = c.Buffer(as_ptr(msg), 4)
+
+    assert_eq(c.socket_send(s, &bound, &out, 1), 4)
+
+    // The select set is the fd_set the shim fills.
+    var rd = c.SocketSet([0; 16])
+    var wr = c.SocketSet([0; 16])
+
+    c.socketset_zero(&rd)
+    c.socketset_zero(&wr)
+    assert_eq(c.socketset_check(&rd, s), 0, "empty")
+    c.socketset_add(&rd, s)
+    assert_eq(c.socketset_check(&rd, s), 1, "added")
+    c.socketset_remove(&rd, s)
+    assert_eq(c.socketset_check(&rd, s), 0, "removed")
+    c.socketset_add(&rd, s)
+
+    var ready: i32 = 0
+
+    for _ in 0..<100
+        ready = c.socketset_select(s, &rd, &wr, 10)
+
+        if ready > 0 then break
+
+        c.socketset_add(&rd, s)
+
+    assert(ready > 0, "the datagram is readable")
+    assert_eq(c.socketset_check(&rd, s), 1)
+
+    var cond = c.SOCKET_WAIT_RECEIVE
+
+    assert_eq(c.socket_wait(s, &cond, 100), 0)
+    assert(cond & c.SOCKET_WAIT_RECEIVE != 0, "wait agrees")
+
+    var inb: [16]u8
+    var from = c.Address(0, 0)
+    var into = c.Buffer(&inb[0], 16)
+
+    assert_eq(c.socket_receive(s, &from, &into, 1), 4)
+    assert_eq(inb[0], u8('p'))
+    assert_eq(inb[3], u8('g'))
+    assert_eq(from.port, bound.port)
+
+    assert_eq(c.socket_shutdown(s, c.SOCKET_SHUTDOWN_READ_WRITE), -1, "a datagram socket is not connected")
+    c.socket_destroy(s)
+
+@test("a stream socket listens and refuses accept with nothing waiting")
+raw_stream()
+    val s = c.socket_create(c.SOCKET_TYPE_STREAM)
+
+    assert(s >= 0)
+
+    var a = address("127.0.0.1", 0).unwrap().to_c()
+
+    assert_eq(c.socket_bind(s, &a), 0)
+    assert_eq(c.socket_listen(s, 4), 0)
+    assert_eq(c.socket_set_option(s, c.SOCKOPT_NONBLOCK, 1), 0)
+
+    var bound = c.Address(0, 0)
+
+    assert_eq(c.socket_get_address(s, &bound), 0)
+
+    val k = c.socket_create(c.SOCKET_TYPE_STREAM)
+
+    c.socket_set_option(k, c.SOCKOPT_NONBLOCK, 1)
+    c.socket_connect(k, &bound)
+
+    var peer = c.Address(0, 0)
+    var accepted: i32 = -1
+
+    for _ in 0..<200
+        accepted = c.socket_accept(s, &peer)
+
+        if accepted >= 0 then break
+
+        var w = c.SOCKET_WAIT_RECEIVE
+
+        c.socket_wait(s, &w, 5)
+
+    assert(accepted >= 0, "the connection was accepted")
+
+    c.socket_destroy(accepted)
+    c.socket_destroy(k)
+    c.socket_destroy(s)
+
+@test("a packet is created, resized and destroyed through the raw layer")
+raw_packet()
+    val d = "hello".bytes
+    val p = c.packet_create(as_ptr(d), 5, c.PACKET_FLAG_RELIABLE)
+
+    assert_eq(p.data_length, usize(5))
+    assert_eq(p.flags & c.PACKET_FLAG_RELIABLE, c.PACKET_FLAG_RELIABLE)
+    assert_eq(p.data[1], u8('e'))
+    assert_eq(c.packet_resize(p, 10), 0)
+    assert_eq(p.data_length, usize(10))
+    assert_eq(p.data[4], u8('o'), "the old bytes survive a resize")
+
+    c.packet_destroy(p)

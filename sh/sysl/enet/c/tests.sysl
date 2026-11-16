@@ -1,0 +1,83 @@
+module sh.sysl.enet.c
+@tests
+
+import sysl.harness.*
+
+// **Every struct declared in `c.sysl` is checked against the C one, and so is every field the layer
+// above reads by name.** sysl lays its own `Peer` and `Host` over ENet's memory, and nothing but
+// these assertions relates the two layouts: an ENet that grows a field changes a number here and
+// fails at the first `sysl test` rather than at a silently wrong read.
+
+@test("the plain structs are the size C says")
+plain_struct_sizes()
+    assert_eq(sizeof(Address), ADDRESS_SIZE)
+    assert_eq(sizeof(Buffer), BUFFER_SIZE)
+    assert_eq(sizeof(Packet), PACKET_SIZE)
+    assert_eq(sizeof(Event), EVENT_SIZE)
+    assert_eq(sizeof(Callbacks), CALLBACKS_SIZE)
+    assert_eq(sizeof(Compressor), COMPRESSOR_SIZE)
+    assert_eq(sizeof(SocketSet), (SOCKETSET_SIZE + 7) / 8 * 8)
+
+    // 8 and 16 on a 64-bit target; a difference here is a platform this was not written for.
+    assert_eq(ADDRESS_SIZE, 8)
+    assert_eq(BUFFER_SIZE, 16)
+
+@test("an fd_set needs no alignment beyond the u64 that holds it")
+socketset_alignment()
+    assert(SOCKETSET_ALIGN <= 8, "a stricter alignment would need a different holder")
+    assert(PROTOCOL_ALIGN <= 8, "the command array is held as bytes")
+
+@test("the packet fields are where C puts them")
+packet_layout()
+    assert_eq(offsetof(Packet, flags), PACKET_OFF_FLAGS)
+    assert_eq(offsetof(Packet, data), PACKET_OFF_DATA)
+    assert_eq(offsetof(Packet, data_length), PACKET_OFF_DATA_LENGTH)
+    assert_eq(offsetof(Packet, free_callback), PACKET_OFF_FREE_CALLBACK)
+    assert_eq(offsetof(Packet, user_data), PACKET_OFF_USER_DATA)
+
+@test("the event fields are where C puts them")
+event_layout()
+    assert_eq(offsetof(Event, peer), EVENT_OFF_PEER)
+    assert_eq(offsetof(Event, channel_id), EVENT_OFF_CHANNEL_ID)
+    assert_eq(offsetof(Event, data), EVENT_OFF_DATA)
+    assert_eq(offsetof(Event, packet), EVENT_OFF_PACKET)
+
+@test("the peer is the size C says, and its fields are where C puts them")
+peer_layout()
+    assert_eq(sizeof(Peer), PEER_SIZE)
+    assert_eq(offsetof(Peer, host), PEER_OFF_HOST)
+    assert_eq(offsetof(Peer, address), PEER_OFF_ADDRESS)
+    assert_eq(offsetof(Peer, data), PEER_OFF_DATA)
+    assert_eq(offsetof(Peer, state), PEER_OFF_STATE)
+    assert_eq(offsetof(Peer, channel_count), PEER_OFF_CHANNEL_COUNT)
+    assert_eq(offsetof(Peer, incoming_bandwidth), PEER_OFF_INCOMING_BANDWIDTH)
+    assert_eq(offsetof(Peer, packets_sent), PEER_OFF_PACKETS_SENT)
+    assert_eq(offsetof(Peer, packet_loss), PEER_OFF_PACKET_LOSS)
+    assert_eq(offsetof(Peer, ping_interval), PEER_OFF_PING_INTERVAL)
+    assert_eq(offsetof(Peer, round_trip_time), PEER_OFF_ROUND_TRIP_TIME)
+    assert_eq(offsetof(Peer, mtu), PEER_OFF_MTU)
+    assert_eq(offsetof(Peer, window_size), PEER_OFF_WINDOW_SIZE)
+    assert_eq(offsetof(Peer, acknowledgements), PEER_OFF_ACKNOWLEDGEMENTS)
+    assert_eq(offsetof(Peer, dispatched_commands), PEER_OFF_DISPATCHED)
+    assert_eq(offsetof(Peer, flags), PEER_OFF_FLAGS)
+    assert_eq(offsetof(Peer, unsequenced_window), PEER_OFF_UNSEQUENCED_WINDOW)
+    assert_eq(offsetof(Peer, event_data), PEER_OFF_EVENT_DATA)
+    assert_eq(offsetof(Peer, total_waiting_data), PEER_OFF_TOTAL_WAITING_DATA)
+
+@test("the host is the size C says, and its fields are where C puts them")
+host_layout()
+    assert_eq(sizeof(Host), HOST_SIZE)
+    assert_eq(offsetof(Host, address), HOST_OFF_ADDRESS)
+    assert_eq(offsetof(Host, peers), HOST_OFF_PEERS)
+    assert_eq(offsetof(Host, channel_limit), HOST_OFF_CHANNEL_LIMIT)
+    assert_eq(offsetof(Host, commands), HOST_OFF_COMMANDS)
+    assert_eq(offsetof(Host, buffers), HOST_OFF_BUFFERS)
+    assert_eq(offsetof(Host, checksum), HOST_OFF_CHECKSUM)
+    assert_eq(offsetof(Host, compressor), HOST_OFF_COMPRESSOR)
+    assert_eq(offsetof(Host, packet_data), HOST_OFF_PACKET_DATA)
+    assert_eq(offsetof(Host, received_address), HOST_OFF_RECEIVED_ADDRESS)
+    assert_eq(offsetof(Host, total_sent_data), HOST_OFF_TOTAL_SENT_DATA)
+    assert_eq(offsetof(Host, intercept), HOST_OFF_INTERCEPT)
+    assert_eq(offsetof(Host, connected_peers), HOST_OFF_CONNECTED_PEERS)
+    assert_eq(offsetof(Host, maximum_packet_size), HOST_OFF_MAXIMUM_PACKET)
+    assert_eq(offsetof(Host, maximum_waiting_data), HOST_OFF_MAXIMUM_WAITING)
