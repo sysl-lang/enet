@@ -220,7 +220,6 @@ end Packet
 impl Drop for Packet
     drop(self)
         c.packet_destroy(self.p)
-end Packet
 
 // ## Peers
 
@@ -516,7 +515,6 @@ end Host
 impl Drop for Host
     drop(self)
         c.host_destroy(self.h)
-end Host
 
 private event_of(e: c.Event) -> Option[Event]
     val peer = Peer(e.peer)
