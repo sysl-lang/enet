@@ -506,7 +506,7 @@ struct Host
     end set_interceptor
 
     // Replaces the checksum with `f`, which must be an `extern` function of this shape.
-    set_checksum(&self, f: *extern(*c.Buffer, usize) -> u32)
+    set_checksum(&self, f: *extern(*const c.Buffer, usize) -> u32)
         var q = self.h
         q.checksum = f
     end set_checksum

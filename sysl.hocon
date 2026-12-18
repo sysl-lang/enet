@@ -3,11 +3,11 @@
 // This is the block a consumer writes to reach this package:
 //
 //     dependencies {
-//       enet { git = "github.com/sysl-lang/enet", version = "0.1.1" }
+//       enet { git = "github.com/sysl-lang/enet", version = "0.1.2" }
 //     }
 //
 // The coordinate is identity rather than a URL, so it carries no `https://`, and the version is the
-// tag `v0.1.1` on this repository.
+// tag `v0.1.2` on this repository.
 //
 // **ENet has to be installed, and so do its headers.** It is vendored nowhere: ENet is a socket
 // library, so there is no board it could run on, and the version a CVE watch cares about is the
@@ -18,10 +18,10 @@
 
 package {
   name    = "enet"
-  version = "0.1.1"
+  version = "0.1.2"
 
   // The compiler this was written against and the only one it is known to build with.
-  sysl = "0.11.5"
+  sysl = "0.21.0"
 }
 
 // `posix` because ENet opens UDP sockets and reads a clock; `heap` because the binding boxes every

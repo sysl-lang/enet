@@ -760,7 +760,7 @@ custom_checksum()
 var checksum_calls: u32 = 0
 
 @export
-count_checksum(b: *c.Buffer, count: usize) -> u32
+count_checksum(b: *const c.Buffer, count: usize) -> u32
     checksum_calls += 1
 
     // A fixed value both ends agree on: valid, and cheap to be sure it is the one in use.

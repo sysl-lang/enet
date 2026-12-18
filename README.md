@@ -7,7 +7,7 @@ Reliable UDP for games, for [sysl](https://github.com/sysl-lang/sysl), bound to
 
 ```
 dependencies {
-  enet { git = "github.com/sysl-lang/enet", version = "0.1.1" }
+  enet { git = "github.com/sysl-lang/enet", version = "0.1.2" }
 }
 ```
 
